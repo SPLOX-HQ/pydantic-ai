@@ -20,6 +20,7 @@ from pydantic_ai._state_parts import drop_rewritten_state
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, durable_operation
+from pydantic_ai.durable_exec._utils import DurableModel
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -1079,6 +1080,11 @@ async def write_summary(
         run_settings = limit_summary
 
     model = summarizer.model if summarizer.model is not None else ctx.model
+    # Inside a durable run the request's model is the run's `DurableModel`. A summary nested in another
+    # strategy is no durable operation of its own, so streamed through that model it reaches the run's
+    # event stream handler as if it were the run's response: it calls the model under the wrapper.
+    if isinstance(model, DurableModel):
+        model = model.wrapped
     # `ctx.model` is an `AbstractModel`, but here it's the model of the request being compacted for, which is a
     # request-response model: a realtime session never compacts.
     assert not is_realtime_model(model), 'a compaction is for a request-response model'
