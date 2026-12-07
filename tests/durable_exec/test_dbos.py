@@ -5950,6 +5950,35 @@ def test_dbos_durability_event_stream_handler_step_config(monkeypatch: pytest.Mo
     assert ('event_handler_config__event_stream_handler', {**config, 'should_retry': _should_retry}) in registered_steps
 
 
+def test_dbos_durability_keeps_a_step_configs_own_should_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    registered_steps: list[tuple[str, dict[str, object]]] = []
+
+    def step(*, name: str, **config: object):
+        registered_steps.append((name, config))
+
+        def decorator(function: Any) -> Any:
+            return function
+
+        return decorator
+
+    def own(error: BaseException) -> bool:
+        return False  # pragma: no cover
+
+    monkeypatch.setattr(DBOS, 'step', step)
+    config = StepConfig(retries_allowed=True, max_attempts=3, should_retry=own)
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:  # pragma: no cover
+            pass
+
+    Agent(
+        TestModel(),
+        name='own_should_retry',
+        capabilities=[DBOSDurability(event_stream_handler=handler, event_stream_handler_step_config=config)],
+    )
+    assert ('own_should_retry__event_stream_handler', {**config}) in registered_steps
+
+
 async def test_dbos_durability_event_stream_handler(dbos: DBOS) -> None:
     events_in_boundary: list[tuple[AgentStreamEvent, bool]] = []
 
