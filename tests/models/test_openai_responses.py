@@ -21,6 +21,7 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
+    AudioUrl,
     BinaryContent,
     BinaryImage,
     Citation,
@@ -1738,14 +1739,61 @@ async def test_image_as_binary_content_input(
     assert result.output == snapshot('The fruit in the image is a kiwi.')
 
 
-async def test_openai_responses_audio_as_binary_content_input(
-    allow_model_requests: None, audio_content: BinaryContent, openai_api_key: str
-):
-    m = OpenAIResponsesModel('gpt-4o', provider=OpenAIProvider(api_key=openai_api_key))
-    agent = Agent(m)
+def test_openai_responses_audio_input_is_off_unless_the_profile_says_so():
+    """Only some models take `input_audio`, so audio is off by default and a `profile=` turns it on; video stays off."""
+    provider = OpenAIProvider(openai_client=MockOpenAIResponses.create_mock(_text_response('')))
+    assert OpenAIResponsesModel('gpt-4o', provider=provider).profile.get('supports_audio_file_input') is False
 
-    with pytest.raises(NotImplementedError):
-        await agent.run(['Whose name is mentioned in the audio?', audio_content])
+    listening = OpenAIResponsesModel(
+        'gpt-4o', provider=provider, profile=ModelProfile(supports_audio_file_input=True, supports_video_input=True)
+    )
+    assert listening.profile.get('supports_audio_file_input') is True
+    assert listening.profile.get('supports_video_input') is False
+    assert listening.profile.get('supported_audio_media_types') == snapshot(
+        frozenset({'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/webm'})
+    )
+
+
+async def test_openai_responses_audio_as_input_audio_data_url(allow_model_requests: None):
+    """Audio goes as `input_audio` with a `data:` URL, in a user prompt and in a tool return."""
+    mock_client = MockOpenAIResponses.create_mock(
+        [response_message([_function_call_item('fc_1', '{}', name='listen')]), _text_response('pineapple')]
+    )
+    model = OpenAIResponsesModel(
+        'gpt-4o',
+        provider=OpenAIProvider(openai_client=mock_client),
+        profile=ModelProfile(supports_audio_file_input=True),
+    )
+    agent = Agent(model=model)
+    wav = BinaryContent(b'RIFF\x00\x00\x00\x00WAVE', media_type='audio/wav')
+
+    @agent.tool_plain
+    def listen() -> ToolReturn:
+        return ToolReturn(return_value=['speech.wav', BinaryContent(b'ID3\x04', media_type='audio/mpeg')])
+
+    result = await agent.run(['What is said?', wav, AudioUrl('data:audio/ogg;base64,T2dnUw==')])
+    assert result.output == 'pineapple'
+
+    second = get_mock_responses_kwargs(mock_client)[1]['input']
+    assert second[0] == snapshot(
+        {
+            'role': 'user',
+            'content': [
+                {'text': 'What is said?', 'type': 'input_text'},
+                {'type': 'input_audio', 'audio_url': 'data:audio/wav;base64,UklGRgAAAABXQVZF'},
+                {'type': 'input_audio', 'audio_url': 'data:audio/ogg;base64,T2dnUw=='},
+            ],
+        }
+    )
+    outputs = [item['output'] for item in second if item.get('type') == 'function_call_output']
+    assert outputs == snapshot(
+        [
+            [
+                {'type': 'input_text', 'text': 'speech.wav'},
+                {'type': 'input_audio', 'audio_url': 'data:audio/mpeg;base64,SUQzBA=='},
+            ]
+        ]
+    )
 
 
 async def test_openai_responses_document_as_binary_content_input(

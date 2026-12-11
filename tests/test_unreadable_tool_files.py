@@ -610,6 +610,7 @@ GEMINI_IMAGES = [
                     'audio': False,
                     'video': False,
                     'image_media_types': COMMON_IMAGES,
+                    'audio_media_types': ['audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm'],
                 }
             ),
             marks=pytest.mark.skipif(not openai_available(), reason='openai not installed'),

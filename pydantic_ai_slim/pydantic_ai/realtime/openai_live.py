@@ -2322,7 +2322,8 @@ async def _tool_result_media(
         _utils.validate_uploaded_file_provider(item, system=provider_name, model_type_name='OpenAILiveModel')
         return uploaded_file_to_response_content(item)
     else:
-        return await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns')  # pyright: ignore[reportPrivateUsage]
+        # Audio and video never get here, so the part is an image or a document.
+        return await OpenAIResponsesModel._map_file_to_response_content(item, 'tool returns')  # pyright: ignore[reportPrivateUsage, reportReturnType]
     raise UserError(
         f'OpenAI GPT-Live cannot send {kind} in a tool result to its delegated backend, which takes only text, '
         'images, and documents. Describe it in text instead.'
