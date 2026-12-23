@@ -6346,13 +6346,10 @@ async def test_empty_response_skipped_in_history(allow_model_requests: None):
 
 
 @pytest.mark.parametrize('send_mode', ['field', 'auto'])
-async def test_thinking_only_response_skipped_in_history(
-    allow_model_requests: None, send_mode: Literal['field', 'auto']
-):
-    """A thinking-only response has no Chat Completions-valid assistant payload.
+async def test_thinking_only_response_kept_in_history(allow_model_requests: None, send_mode: Literal['field', 'auto']):
+    """A thinking-only response the agent retries stays in the history with its thinking field.
 
-    Custom reasoning fields like `reasoning_content` do not satisfy Chat Completions'
-    requirement that assistant messages have `content` unless `tool_calls` is populated.
+    Its `content` is empty rather than `None`, which Chat Completions rejects without `tool_calls`.
     """
     responses = [
         completion_message(
@@ -6377,7 +6374,9 @@ async def test_thinking_only_response_skipped_in_history(
 
     second_call_messages = get_mock_chat_completion_kwargs(mock_client)[1]['messages']
     assistant_messages = [message for message in second_call_messages if message.get('role') == 'assistant']
-    assert assistant_messages == []
+    assert assistant_messages == [
+        {'role': 'assistant', 'reasoning_content': 'Let me think about this...', 'content': ''}
+    ]
 
 
 async def test_process_response_no_created_timestamp(allow_model_requests: None):

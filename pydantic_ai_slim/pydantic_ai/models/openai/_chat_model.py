@@ -1207,7 +1207,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             return self._into_message_param()
 
         def _into_message_param(self) -> chat.ChatCompletionAssistantMessageParam | None:
-            """Converts the collected texts and tool calls into a single OpenAI `ChatCompletionAssistantMessageParam`.
+            """Converts the collected texts, thinking and tool calls into a single OpenAI `ChatCompletionAssistantMessageParam`.
 
             This method serves as a hook that can be overridden by subclasses
             to implement custom logic for how collected parts are transformed into the final message parameter.
@@ -1217,9 +1217,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 or `None` if there is nothing to send (e.g. the `ModelResponse` had no parts because
                 the model returned an empty response). Returning `None` ensures we don't emit an
                 assistant message with `content=None` and no `tool_calls`, which the Chat Completions
-                API rejects with a 400 error.
+                API rejects with a 400 error. A response of nothing but thinking that goes back in a
+                field of its own is sent with that field and an empty `content` instead.
             """
-            if not self.texts and not self.tool_calls:
+            thinking_only = not self.texts and not self.tool_calls
+            if thinking_only and not any(any(contents) for contents in self.thinkings.values()):
                 return None
             message_param = chat.ChatCompletionAssistantMessageParam(role='assistant')
             # Chat Completions stores one `content` string per assistant message, so multiple
@@ -1231,7 +1233,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             if self.texts:
                 message_param['content'] = '\n\n'.join(self.texts)
             else:
-                message_param['content'] = None
+                message_param['content'] = '' if thinking_only else None
             if self.tool_calls:
                 message_param['tool_calls'] = self.tool_calls
             return message_param
