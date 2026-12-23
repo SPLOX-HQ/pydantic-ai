@@ -6,7 +6,7 @@ Kept outside `background_tools` so that `guardrails` can recognize a result with
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic_ai.messages import DataCapabilityPart, TextContent, ToolResultSource, UserContent
@@ -23,6 +23,7 @@ class BackgroundToolResultPart(
     name='tool_result',
     tag='tool_result',
     attributes=('tool_name', 'tool_call_id', 'outcome'),
+    attribution_only=True,
 ):
     """A background tool call's result, delivered once the call finishes.
 
@@ -40,6 +41,11 @@ class BackgroundToolResultPart(
     outcome: str | None = None
     """`'failed'` for a call that failed, or `'denied'` for a call a hook refused, like
     [`ToolReturnPart.outcome`][pydantic_ai.messages.ToolReturnPart.outcome]."""
+
+    def __post_init__(self) -> None:
+        # Stored only when true: a part saved before the flag was sent with the attribution alone, and keeps that note.
+        if not self.rendering.attribution_only:
+            self.rendering = replace(self.rendering, attribution_only=True)
 
 
 def make_background_result(

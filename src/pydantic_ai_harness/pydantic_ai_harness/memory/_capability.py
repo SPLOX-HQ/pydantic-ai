@@ -92,6 +92,7 @@ class MemorySnapshotPart(
     namespace='memory',
     name='snapshot',
     tag='memory',
+    attribution_only=True,
     compaction_survival=CompactionSurvival(keep_latest_by=('scope_hash', 'memory_id')),
 ):
     """A snapshot of stored memory, as `Memory` records it in the conversation at the start of a run.
@@ -112,6 +113,11 @@ class MemorySnapshotPart(
 
     memory_id: str
     """The `id` of the `Memory` capability that recorded it, or `''`. Never sent to the model."""
+
+    def __post_init__(self) -> None:
+        # Stored only when true: a part saved before the flag was sent with the attribution alone, and keeps that note.
+        if not self.rendering.attribution_only:
+            self.rendering = replace(self.rendering, attribution_only=True)
 
 
 WriteMetadataFunc: TypeAlias = Callable[[RunContext[AgentDepsT]], Mapping[str, str] | None]
