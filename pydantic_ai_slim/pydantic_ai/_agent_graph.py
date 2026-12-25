@@ -144,12 +144,14 @@ from ._capability_state import CapabilityStateValues
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
+    compaction_kept_responses,
     context_input_tokens,
     context_tokens,
     mark_compacted_size,
     mark_compaction_kept_responses,
     mark_context_input_tokens,
     unmark_compacted_size,
+    unmark_compaction_kept_responses,
 )
 from ._conversation_marks import stored_boundary
 from ._deferred_capabilities import (
@@ -1439,19 +1441,56 @@ def _part_position(messages: Sequence[_messages.ModelMessage], part: _messages.C
     raise AssertionError('The compacted history was checked to contain its `CompactionPart`.')  # pragma: no cover
 
 
+def _responses_with_usage(messages: Sequence[_messages.ModelMessage]) -> int:
+    return sum(1 for message in messages if isinstance(message, _messages.ModelResponse) and message.usage.input_tokens)
+
+
 def _mark_kept_responses(committed: Sequence[_messages.ModelMessage], holder: int) -> None:
     """Record on the message holding a compaction's part how many responses with usage it kept after it, if any.
 
     Those responses measured the history before the compaction, so a size estimate doesn't read them as the size of the
     compacted history, and a size trigger doesn't fire again straight away.
+
+    No message without a part has such a record. The message of an earlier compaction's part also holds what was merged
+    into it, like the user prompt after a summary, and a handler that keeps a copy of that prompt copies the record with
+    it: merged into this compaction's message as the next run starts, it would replace the record made here.
     """
-    kept = sum(
-        1
-        for message in committed[holder + 1 :]
-        if isinstance(message, _messages.ModelResponse) and message.usage.input_tokens
-    )
-    if kept:
+    for message in committed:
+        if not any(isinstance(part, _messages.CompactionPart) for part in message.parts):
+            unmark_compaction_kept_responses(message)
+    if kept := _responses_with_usage(committed[holder + 1 :]):
         mark_compaction_kept_responses(committed[holder], kept)
+
+
+async def _bound_kept_responses(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]], messages: list[_messages.ModelMessage]
+) -> None:
+    """Bound the latest compaction's record of the responses it kept by those the history holds as the run starts.
+
+    A history cut short among the kept responses, such as to answer an earlier prompt again, holds fewer than were
+    recorded. The run's own responses would then count as kept ones up to that number, and none of them would measure
+    the compacted history. A durable run recorded before the bound replays without it, so its estimates don't change.
+    """
+    holder = next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if any(isinstance(part, _messages.CompactionPart) for part in messages[index].parts)
+        ),
+        None,
+    )
+    if holder is None:
+        return
+    held = _responses_with_usage(messages[holder + 1 :])
+    if compaction_kept_responses(messages[holder]) <= held:
+        return
+    from .durable_exec._base import BOUNDED_KEPT_RESPONSES_PATCH
+    from .durable_exec._patches import replay_patched
+
+    if await replay_patched(build_run_context(ctx), BOUNDED_KEPT_RESPONSES_PATCH):
+        # A copy: the history the run was given isn't the run's to change.
+        messages[holder] = replace(messages[holder])
+        mark_compaction_kept_responses(messages[holder], held)
 
 
 async def _compacted_size(
@@ -2158,6 +2197,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
         # Use the `capture_run_messages` list as the message history so that new messages are added to it
         ctx.state.message_history = messages
         ctx.deps.new_message_index = len(messages)
+        await _bound_kept_responses(ctx, messages)
 
         if self.deferred_tool_results is not None:
             return await self._handle_deferred_tool_results(self.deferred_tool_results, messages, ctx)

@@ -10568,6 +10568,70 @@ async def test_dbos_durability_compaction_runs_model_calls_as_steps(
     assert steps == [*model_steps[:2], *patch_step, *model_steps[2:]]
 
 
+@pytest.mark.parametrize('patched', [True, False])
+async def test_dbos_durability_bounds_the_kept_responses_of_a_cut_history(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """A run whose history records more kept responses than it holds compacts on the size its own response measured.
+
+    A workflow recorded before the bound replays with the record its history came with: it didn't compact there, and
+    its next recorded step is the model's.
+    """
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if isinstance(messages[-1].parts[-1], ToolReturnPart):
+            return ModelResponse(parts=[TextPart('done')], usage=RequestUsage(input_tokens=20, output_tokens=1))
+        return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=950, output_tokens=1))
+
+    class Summarize(AbstractCapability[None]):
+        async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+            part = CompactionPart(content='a summary')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *request.messages[-2:]],
+                part=part,
+                handler='summarize',
+                kept_from=1,
+            )
+
+    agent = Agent(
+        FunctionModel(model_fn),
+        name='durability_kept_responses',
+        deps_type=type(None),
+        capabilities=[CompactionThreshold(tokens=850), Summarize(), DBOSDurability()],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[CompactionPart(content='an earlier summary'), UserPromptPart('hi')],
+            metadata={'__pydantic_ai__': {'compaction_kept_responses': 5}},
+        ),
+        ModelResponse(parts=[TextPart('hello')], usage=RequestUsage(input_tokens=900, output_tokens=1)),
+    ]
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> tuple[str, list[str]]:
+        result = await agent.run('next', message_history=history)
+        return result.output, [record.reason for record in result.compactions]
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    if not patched:
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await run_durable_agent() == ('done', ['threshold'] if patched else [])
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(wfid)]
+    assert steps.count('durability_kept_responses__model.request') == 2
+    assert [step for step in steps if step.startswith('DBOS.patch')] == (
+        ['DBOS.patch-pydantic_ai:bounded_kept_responses', 'DBOS.patch-pydantic_ai:compacted_size'] if patched else []
+    )
+
+
 async def test_dbos_server_compaction_drops_earlier_history_from_the_model_step(
     allow_model_requests: None, dbos: DBOS
 ) -> None:

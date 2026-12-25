@@ -10,6 +10,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import CompactionThreshold
 from pydantic_ai.exceptions import ModelAPIError
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -26,12 +27,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    estimate_context_tokens,
     estimate_token_count,
     pin,
 )
@@ -679,3 +681,30 @@ async def test_the_latest_workspace_response_is_kept(
     ]
     result = await handled(strategy, history, model=TestModel(custom_output_text='summary'))
     assert result[-2:] == history[-2:]
+
+
+async def test_a_second_summary_beside_kept_user_messages_is_measured_by_the_next_run() -> None:
+    """A user message kept beside two summaries doesn't bring the first one's record of kept responses to the second.
+
+    A run merges the first summary with the user message kept after it. The second summary, which keeps fewer responses,
+    keeps that message again, out of the request that held the first one, and the next run merges it into the second
+    summary's: the run's response still measures the compacted history.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=5_000, output_tokens=1))
+
+    def agent(keep_tokens: int) -> Agent[object, str]:
+        compaction = SummarizingCompaction[object](keep_tokens=keep_tokens, keep_user_messages=True, receipts=False)
+        return Agent(FunctionModel(respond), capabilities=[compaction])
+
+    history: list[ModelMessage] = []
+    for turn in range(8):
+        history = (await agent(100).run(f'{turn} ' + 'word ' * 20, message_history=history)).all_messages()
+
+    for keep_tokens in (100, 30):
+        history = (await agent(keep_tokens).compact_history(history)).all_messages()
+        assert [type(part) for part in history[0].parts] == [CompactionPart]
+        history = (await agent(keep_tokens).run('next', message_history=history)).all_messages()
+        assert [type(part) for part in history[0].parts[:2]] == [CompactionPart, UserPromptPart]
+        assert estimate_context_tokens(history) == 5_001

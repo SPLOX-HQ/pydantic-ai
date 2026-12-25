@@ -420,6 +420,13 @@ COMPACTED_SIZE_PATCH = 'pydantic_ai:compacted_size'
 The record changes the token estimate of a history reloaded after it, so a run recorded before it replays without one.
 """
 
+BOUNDED_KEPT_RESPONSES_PATCH = 'pydantic_ai:bounded_kept_responses'
+"""Patch ID marking durable histories in which a run bounds its history's record of the responses a compaction kept.
+
+The record changes the token estimate, so a run recorded before replays with the one its history came with. Asked as
+the run starts, and only when the record counts more responses than the history holds.
+"""
+
 DEFERRED_WRAPPER_GATE_PATCH = 'pydantic_ai:deferred_wrapper_gate'
 """Patch ID marking durable histories in which a deferred capability's wrapper toolset is gated on its load.
 

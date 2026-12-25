@@ -38,6 +38,7 @@ __all__ = (
     'marked_context_input_tokens',
     'recorded_context_window',
     'unmark_compacted_size',
+    'unmark_compaction_kept_responses',
 )
 
 # Unlike the continuation replace marker in `models/_continuation.py`, this one persists into history, where
@@ -77,28 +78,35 @@ def marked_context_input_tokens(response: ModelResponse | StreamedResponse) -> i
     return None
 
 
+def _mark(message: ModelMessage, key: str, value: int) -> None:
+    """Record `value` on `message`, in metadata of its own: a copy made with `replace` shares its original's."""
+    metadata = dict(message.metadata or {})
+    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    metadata[_PYDANTIC_AI_METADATA_KEY] = {**(namespace if _utils.is_str_dict(namespace) else {}), key: value}
+    message.metadata = metadata
+
+
+def _unmark(message: ModelMessage, key: str) -> None:
+    """Remove what `_mark` recorded on `message` or on the message it's a copy of, which keeps its record."""
+    metadata = dict(message.metadata or {})
+    namespace = metadata.pop(_PYDANTIC_AI_METADATA_KEY, None)
+    # A hook may have replaced the metadata since the record was written: then there's nothing to remove.
+    if not _utils.is_str_dict(namespace) or key not in namespace:
+        return
+    rest = {name: value for name, value in namespace.items() if name != key}
+    if rest:
+        metadata[_PYDANTIC_AI_METADATA_KEY] = rest
+    message.metadata = metadata or None
+
+
 def mark_compacted_size(request: ModelRequest, tokens: int) -> None:
     """Record on the request a compaction ends with the estimated tokens of the compacted history up to it."""
-    metadata = dict(request.metadata or {})
-    namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
-    metadata[_PYDANTIC_AI_METADATA_KEY] = {
-        **(namespace if _utils.is_str_dict(namespace) else {}),
-        _COMPACTED_SIZE_KEY: tokens,
-    }
-    request.metadata = metadata
+    _mark(request, _COMPACTED_SIZE_KEY, tokens)
 
 
 def unmark_compacted_size(request: ModelRequest) -> None:
     """Remove the compacted size `mark_compacted_size` recorded on `request`, for a compaction that was discarded."""
-    metadata = dict(request.metadata or {})
-    namespace = metadata.pop(_PYDANTIC_AI_METADATA_KEY, None)
-    # A hook may have replaced the metadata since the record was written: then there's nothing to remove.
-    if not _utils.is_str_dict(namespace) or _COMPACTED_SIZE_KEY not in namespace:
-        return
-    rest = {key: value for key, value in namespace.items() if key != _COMPACTED_SIZE_KEY}
-    if rest:
-        metadata[_PYDANTIC_AI_METADATA_KEY] = rest
-    request.metadata = metadata or None
+    _unmark(request, _COMPACTED_SIZE_KEY)
 
 
 def compacted_size(request: ModelRequest) -> int | None:
@@ -110,9 +118,12 @@ def compacted_size(request: ModelRequest) -> int | None:
 
 def mark_compaction_kept_responses(holder: ModelMessage, kept: int) -> None:
     """Record on the message holding a compaction's part how many responses with usage it kept as they were after it."""
-    metadata = holder.metadata or {}
-    metadata.setdefault(_PYDANTIC_AI_METADATA_KEY, {})[_COMPACTION_KEPT_RESPONSES_KEY] = kept
-    holder.metadata = metadata
+    _mark(holder, _COMPACTION_KEPT_RESPONSES_KEY, kept)
+
+
+def unmark_compaction_kept_responses(message: ModelMessage) -> None:
+    """Remove the record of `mark_compaction_kept_responses` from a copy of a message that held a compaction's part."""
+    _unmark(message, _COMPACTION_KEPT_RESPONSES_KEY)
 
 
 def compaction_kept_responses(holder: ModelMessage) -> int:

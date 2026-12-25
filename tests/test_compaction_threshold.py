@@ -7,7 +7,7 @@ compacts like `NativeCompaction` or a summary of the application's own.
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
@@ -454,3 +454,93 @@ async def test_a_response_before_the_latest_compaction_is_no_anchor():
 
     assert result.compactions == []
     assert handler.calls == []
+
+
+@dataclass
+class KeepUserPrompts(AbstractCapability[Any]):
+    """Compacts into a summary, copies of the user prompts of what it summarized, and the last `keep` messages."""
+
+    keep: int
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        start = len(request.messages) - self.keep
+        part = CompactionPart(content='summary')
+        copies = [
+            replace(message, parts=prompts)
+            for message in request.messages[:start]
+            if isinstance(message, ModelRequest)
+            and (prompts := [part for part in message.parts if isinstance(part, UserPromptPart)])
+        ]
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), *copies, *request.messages[start:]],
+            part=part,
+            handler='keep_user_prompts',
+            kept_from=1 + len(copies),
+        )
+
+
+def lookup_then_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    """Calls `lookup` with 950 tokens of context, then answers with little."""
+    if isinstance(messages[-1].parts[-1], ToolReturnPart):
+        return ModelResponse(parts=[TextPart('done')], usage=usage(20))
+    return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=usage(950))
+
+
+async def test_a_copied_user_prompt_leaves_an_earlier_compactions_record_behind():
+    """What a compaction kept is recorded on the message holding its part, and on no copy of an earlier one.
+
+    A run merges the first summary with the user prompt after it, so that prompt's message holds the first summary's
+    record of three kept responses. The second summary copies the prompt out of it, and the next run merges the copy
+    into the second summary's message, which kept one response: were the first record copied too, it would replace the
+    second one's, and the run would pass over the fresh responses that measure the compacted history.
+    """
+    model = FunctionModel(lookup_then_text, model_name='primary', profile=ModelProfile(context_window=WINDOW))
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')])]
+    for prompt in ('one', 'two', 'three'):
+        history += [
+            ModelResponse(parts=[TextPart('ok')], usage=usage(900)),
+            ModelRequest(parts=[UserPromptPart(prompt)]),
+        ]
+    first = await agent_with(model, CompactionThreshold(), KeepUserPrompts(keep=6)).compact_history(history)
+    assert first.all_messages()[0].metadata == {'__pydantic_ai__': {'compaction_kept_responses': 3}}
+
+    plain = Agent(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')], usage=usage(20))))
+    merged = (await plain.run(message_history=first.all_messages())).all_messages()
+    assert [type(part).__name__ for part in merged[0].parts] == ['CompactionPart', 'UserPromptPart']
+
+    agent = agent_with(model, CompactionThreshold(), KeepUserPrompts(keep=2))
+    second = (await agent.compact_history(merged)).all_messages()
+    assert [message.metadata for message in second if isinstance(message, ModelRequest)] == [
+        {'__pydantic_ai__': {'compaction_kept_responses': 1}},
+        *([None] * 4),
+    ]
+
+    result = await agent.run('next', message_history=second)
+
+    assert result.output == 'done'
+    assert [record.reason for record in result.compactions] == ['threshold']
+
+
+async def test_a_run_records_no_more_kept_responses_than_its_history_holds():
+    """A history cut short among the responses its compaction kept has fewer than the compaction recorded.
+
+    They're still not the compacted history's size, but the run's own responses are.
+    """
+    model = FunctionModel(lookup_then_text, model_name='primary', profile=ModelProfile(context_window=WINDOW))
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[CompactionPart(content='summary'), UserPromptPart('hi')],
+            metadata={'mine': 1, '__pydantic_ai__': {'compaction_kept_responses': 5}},
+        ),
+        ModelResponse(parts=[TextPart('ok')], usage=usage(900)),
+    ]
+    summarize = KeepLatestTurn()
+
+    result = await agent_with(model, CompactionThreshold(), summarize).run('next', message_history=history)
+
+    assert result.output == 'done'
+    # Not on the kept response's 900 tokens, before the first request, but on the 950 of the response to it.
+    [request] = summarize.calls
+    assert isinstance(request.messages[-1].parts[-1], ToolReturnPart)
+    # The history the run was given is as it was.
+    assert history[0].metadata == {'mine': 1, '__pydantic_ai__': {'compaction_kept_responses': 5}}
